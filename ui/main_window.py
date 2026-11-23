@@ -56,8 +56,10 @@ import domain
 from application import ApplicationService
 from application.service import LlmUnavailable, SessionUnavailable
 from application.command_rules import fully_allowed
+from ui.chat_pane import AUTO_ALL, AUTO_FILTERS, AUTO_OFF
 from application.terminal_mcp import (
     REQUEST_TIMEOUT,
+    is_request_timeout,
     CommandAnswer,
     CommandAsk,
     CommandStep,
@@ -607,6 +609,8 @@ class MainWindow(QMainWindow):
         self._mcp_hold: Set[str] = set()
         self._mcp_order: List[str] = []
         self._reviewing: Dict[str, tuple] = {}
+        self._quiet_review: Set[str] = set()
+        self._review_halt: Set[str] = set()
         self._step_gates: Dict[str, threading.Event] = {}
         self._parked_cards: Dict[str, object] = {}
         self._review_commands: Dict[str, str] = {}
@@ -638,6 +642,10 @@ class MainWindow(QMainWindow):
         self.chat_pane.command_interrupt.connect(self._on_review_interrupt)
         self.chat_pane.command_resized.connect(self._on_review_resize)
         self._lounge.command_decided.connect(self._on_command_decided)
+        self._lounge.output_decided.connect(self._on_output_decided)
+        self._lounge.command_input.connect(self._on_review_input)
+        self._lounge.command_interrupt.connect(self._on_review_interrupt)
+        self._lounge.command_resized.connect(self._on_review_resize)
         self.chat_pane.rule_requested.connect(self._on_add_command_rule)
         self._lounge.rule_requested.connect(self._on_add_command_rule)
         self._lounge_done.connect(self._on_lounge_done)
@@ -3076,8 +3084,6 @@ class MainWindow(QMainWindow):
                     else self._formats.stdout
                 )
                 card.append_output(event.payload, fmt)
-            if card.is_live() and active == sid:
-                self._fit_live_terminal(card, scroll)
             if active == sid:
                 if card.is_fullscreen():
                     self._show_card_top(card, scroll)
@@ -3448,7 +3454,13 @@ class MainWindow(QMainWindow):
         card = self.chat_pane.command_request()
         if card is not None and card.request_id() == request_id:
             return card
-        return self._parked_cards.get(request_id)
+        parked = self._parked_cards.get(request_id)
+        if parked is not None:
+            return parked
+        lounge = self._lounge.command_request()
+        if lounge is not None and lounge.request_id() == request_id:
+            return lounge
+        return None
 
     def _attach_parked(self, request_id: str) -> bool:
         card = self._parked_cards.pop(request_id, None)
@@ -3499,17 +3511,23 @@ class MainWindow(QMainWindow):
         )
         self._queue_pattern_run(prompt)
 
+    def _auto_mode(self, prompt: CommandAsk) -> str:
+        if lounge_tab_id(prompt.origin_id):
+            return self._lounge.auto_run_mode()
+        return self.chat_pane.auto_run_mode()
+
+    def _auto_runs(self, prompt: CommandAsk) -> bool:
+        """Полное автовыполнение, только полное совпадение с фильтрами или ничего."""
+        mode = self._auto_mode(prompt)
+        if mode == AUTO_OFF:
+            return False
+        if mode == AUTO_ALL:
+            return True
+        return mode == AUTO_FILTERS and fully_allowed(prompt.spans)
+
     def _queue_pattern_run(self, prompt: CommandAsk) -> None:
-        """Полное совпадение с шаблонами: блок уже на экране, выполнение без клика."""
-        if not fully_allowed(prompt.spans):
-            return
-        tab_id = lounge_tab_id(prompt.origin_id)
-        enabled = (
-            self._lounge.auto_run_on_match()
-            if tab_id
-            else self.chat_pane.auto_run_on_match()
-        )
-        if not enabled:
+        """Если режим позволяет, блок уже на экране и команда идёт без клика."""
+        if not self._auto_runs(prompt):
             return
         request_id = prompt.request_id
         QTimer.singleShot(0, lambda: self._run_matched_request(request_id))
@@ -3520,15 +3538,7 @@ class MainWindow(QMainWindow):
             if item[0].request_id == request_id:
                 prompt = item[0]
                 break
-        if prompt is None or not fully_allowed(prompt.spans):
-            return
-        tab_id = lounge_tab_id(prompt.origin_id)
-        enabled = (
-            self._lounge.auto_run_on_match()
-            if tab_id
-            else self.chat_pane.auto_run_on_match()
-        )
-        if not enabled:
+        if prompt is None or not self._auto_runs(prompt):
             return
         self._on_command_decided(request_id, "run", "", auto=True)
 
@@ -3613,26 +3623,36 @@ class MainWindow(QMainWindow):
                     ),
                 )
             found = (prompt, found[1])
-        if (
-            action == "run"
-            and not auto
-            and not lounge_tab_id(prompt.origin_id)
-            and self.chat_pane.review_before_send()
-        ):
+        if action in ("run", "always"):
+            preview = (
+                False
+                if lounge_tab_id(prompt.origin_id)
+                else self.chat_pane.review_before_send()
+            )
             self._reviewing[request_id] = found
             self._mcp_hold.add(pending_key)
-            self._hidden_terminal.add(prompt.session_id)
-            self.chat_pane.show_command_running(request_id)
-            self._start_command_review(prompt)
-            self._arm_peer_watch(request_id)
-            return
-        if action in ("run", "always"):
             self._hidden_terminal.add(prompt.session_id)
             tab = lounge_tab_id(prompt.origin_id)
             if tab:
                 self._lounge_runs[prompt.session_id] = tab
-        else:
-            self._hidden_terminal.discard(prompt.session_id)
+            if action == "always":
+                allow = getattr(self._service, "_command_allow", None)
+                remember = getattr(allow, "remember", None)
+                if callable(remember):
+                    try:
+                        remember(prompt.session_id, prompt.command)
+                    except Exception:
+                        pass
+            if not preview:
+                self._quiet_review.add(request_id)
+            card = self._command_card(request_id)
+            if card is not None:
+                card.show_running(quiet=not preview)
+            self._start_command_review(prompt)
+            self._arm_peer_watch(request_id)
+            return
+        self._quiet_review.discard(request_id)
+        self._hidden_terminal.discard(prompt.session_id)
         self._hide_request(prompt)
         if action not in ("run", "always"):
             self._record_tool_outcome(prompt, action, reason)
@@ -3678,6 +3698,9 @@ class MainWindow(QMainWindow):
             rows = []
             stopped = False
             for index, step in enumerate(steps):
+                if request_id in self._review_halt:
+                    stopped = True
+                    break
                 if stopped or (alive is not None and not alive()):
                     rows.append((step.command, "", REQUEST_TIMEOUT, None))
                     stopped = True
@@ -3696,8 +3719,8 @@ class MainWindow(QMainWindow):
                     model_text = str(exc) or "не удалось выполнить команду"
                     output = ""
                     code = None
-                if model_text == REQUEST_TIMEOUT:
-                    rows.append((step.command, "", REQUEST_TIMEOUT, None))
+                if is_request_timeout(model_text):
+                    rows.append((step.command, output, model_text, code))
                     stopped = True
                     continue
                 rows.append((step.command, output, model_text, code))
@@ -3732,14 +3755,17 @@ class MainWindow(QMainWindow):
             gate.set()
 
     def _on_review_batch(self, request_id: str, rows: object) -> None:
+        self._review_halt.discard(request_id)
         if request_id not in self._reviewing:
             return
         items = list(rows or [])
-        if any(len(item) > 2 and item[2] == REQUEST_TIMEOUT for item in items):
-            self._deliver_rows(request_id, items)
-            return
+        quiet = request_id in self._quiet_review
+        timed_out = any(
+            len(item) > 2 and is_request_timeout(str(item[2])) for item in items
+        )
         card = self._command_card(request_id)
-        if card is None:
+        if quiet or timed_out or card is None:
+            self._quiet_review.discard(request_id)
             self._deliver_rows(request_id, items)
             return
         card.show_step_results(items)
@@ -3826,8 +3852,9 @@ class MainWindow(QMainWindow):
         found = self._reviewing.get(request_id)
         if found is None:
             return
+        self._review_halt.add(request_id)
         try:
-            self._service.cancel_command(found[0].session_id)
+            self._service.release_mcp_command(found[0].session_id)
         except Exception:
             return
 
@@ -3857,8 +3884,11 @@ class MainWindow(QMainWindow):
     ) -> None:
         if request_id not in self._reviewing:
             return
+        self._review_halt.discard(request_id)
+        quiet = request_id in self._quiet_review
+        self._quiet_review.discard(request_id)
         card = self._command_card(request_id)
-        if card is None:
+        if quiet or card is None:
             shown = output if str(output).strip() else model_text
             self._on_output_decided(request_id, shown, False, model_text, code)
             return
@@ -3880,6 +3910,7 @@ class MainWindow(QMainWindow):
         self._mcp_hold.discard(pending_key)
         self._review_commands.pop(request_id, None)
         self._step_gates.pop(request_id, None)
+        self._quiet_review.discard(request_id)
         self._hidden_terminal.discard(prompt.session_id)
         self._hide_request(prompt)
         if str(model_text).lstrip().startswith("["):

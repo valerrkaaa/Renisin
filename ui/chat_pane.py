@@ -7,11 +7,13 @@ from __future__ import annotations
 import html
 import math
 import re
+import time
 from typing import List, Optional, Sequence, Tuple
 
 from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QTextCharFormat, QTextOption
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QFrame,
@@ -21,6 +23,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPlainTextEdit,
     QPushButton,
+    QRadioButton,
     QScrollArea,
     QSizePolicy,
     QSpinBox,
@@ -29,7 +32,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from application.terminal_mcp import format_command_results, parse_call
+from application.terminal_mcp import countdown_label, format_command_results, parse_call
 from screen_log import plain_terminal_text
 from ui.command_input import five_line_height, one_line_height
 from ui.fitted_text import FittedText, clamp_scroll_host, fit_limited_height, scroll_or_chain
@@ -44,11 +47,60 @@ _PATH_LINE = re.compile(r"^(?:path|file|файл|путь)\s*[:=]\s*(.*?)\s*$", 
 _OLD_LINE = re.compile(r"^(?:old|было|старое)\s*[:=]\s*\|?\s*(.*)$", re.IGNORECASE)
 _NEW_LINE = re.compile(r"^(?:new|стало|новое)\s*[:=]\s*\|?\s*(.*)$", re.IGNORECASE)
 _THINKING_FRAMES = ("Думает", "Думает.", "Думает..", "Думает...")
+_RUN_FRAMES = ("Выполняется", "Выполняется.", "Выполняется..", "Выполняется...")
+_QUIET_REVEAL_MS = 5000
 _SELECTABLE = ("chatUser", "chatAssistant", "chatPlain", "shellCode")
 _COMMAND_MAX_LINES = 20
 _OUTPUT_MAX_LINES = 20
 _CODE_MARGIN = 6
 _CHANGED_MARK = " (изменённое)"
+
+AUTO_ALL = "all"
+AUTO_FILTERS = "filters"
+AUTO_OFF = "off"
+_AUTO_CHOICES = (
+    (AUTO_ALL, "autoRunAll", "всё", "Полное автовыполнение: все команды выполняются сразу."),
+    (
+        AUTO_FILTERS,
+        "autoRunFilters",
+        "фильтры",
+        "Авто при фильтрах: только при полном совпадении с фильтрами.",
+    ),
+    (AUTO_OFF, "autoRunOff", "выкл", "Автовыполнение выключено. Каждую команду нужно подтвердить."),
+)
+
+
+class AutoRunPicker(QWidget):
+    """Три режима автовыполнения. По умолчанию — только полное совпадение с фильтрами."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("autoRun")
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        self._buttons: dict = {}
+        group = QButtonGroup(self)
+        group.setExclusive(True)
+        for mode, name, text, tip in _AUTO_CHOICES:
+            button = QRadioButton(text)
+            button.setObjectName(name)
+            button.setToolTip(tip)
+            group.addButton(button)
+            layout.addWidget(button)
+            self._buttons[mode] = button
+        self._buttons[AUTO_FILTERS].setChecked(True)
+
+    def mode(self) -> str:
+        for mode, button in self._buttons.items():
+            if button.isChecked():
+                return mode
+        return AUTO_FILTERS
+
+    def set_mode(self, mode: str) -> None:
+        button = self._buttons.get(mode)
+        if button is not None:
+            button.setChecked(True)
 
 
 class _SelectableText(QTextEdit):
@@ -402,8 +454,28 @@ class _CaptureEdit(QPlainTextEdit):
 
     def resizeEvent(self, event) -> None:  # type: ignore[override]
         super().resizeEvent(event)
-        if self._max_lines:
-            self._fit()
+        if not self._max_lines:
+            return
+        before = self.height()
+        self._fit()
+        if self.height() != before:
+            self._pin_review_after_resize()
+
+    def _pin_review_after_resize(self) -> None:
+        card = self.parentWidget()
+        while card is not None and not hasattr(card, "in_review"):
+            card = card.parentWidget()
+        if card is None or not card.in_review():
+            return
+        chat = card.parentWidget()
+        while chat is not None and not hasattr(chat, "reveal_command_request"):
+            chat = chat.parentWidget()
+        if chat is None:
+            return
+        if getattr(chat, "_pinning", False):
+            chat._pin_again = True
+            return
+        chat.reveal_command_request()
 
     def _fit(self) -> None:
         if self._max_lines:
@@ -533,6 +605,11 @@ def _step_specs(
     return [(intent, command)], False
 
 
+# Живой вывод длинной команды не перерисовывается целиком на каждый кусок.
+_OUTPUT_PAINT_S = 0.05
+_LIVE_PAINT_CHARS = 64_000
+
+
 class _CommandRequest(QFrame):
     """Подтверждение команды, которую модель хочет выполнить через MCP."""
 
@@ -610,6 +687,10 @@ class _CommandRequest(QFrame):
         for index, (description, text) in enumerate(specs):
             self._add_step(steps_layout, index, description, text)
         layout.addWidget(steps_host)
+        self._run_label = QLabel("")
+        self._run_label.setObjectName("commandRunning")
+        self._run_label.setVisible(False)
+        layout.addWidget(self._run_label)
         self._code = self._step_rows[0]["editor"]
         self._command_edit = self._code
         self._output = self._step_rows[0]["output"]
@@ -647,6 +728,22 @@ class _CommandRequest(QFrame):
         live_layout.addWidget(self._screen)
         self._live_host.setParent(self)
         self._live_host.setVisible(False)
+        self._countdown = QLabel("", self)
+        self._countdown.setObjectName("commandCountdown")
+        self._countdown.setVisible(False)
+        self._run_started = 0.0
+        self._countdown_timer = QTimer(self)
+        self._countdown_timer.setInterval(1000)
+        self._countdown_timer.timeout.connect(self._sync_countdown)
+        self._quiet = False
+        self._live_open = False
+        self._run_phase = 0
+        self._run_timer = QTimer(self)
+        self._run_timer.setInterval(400)
+        self._run_timer.timeout.connect(self._advance_running)
+        self._quiet_timer = QTimer(self)
+        self._quiet_timer.setSingleShot(True)
+        self._quiet_timer.timeout.connect(self.reveal_live_io)
 
         run = QPushButton("Выполнить")
         run.setObjectName("primaryButton")
@@ -675,6 +772,11 @@ class _CommandRequest(QFrame):
         self._prompted = False
         self._raw = ""
         self._live = ""
+        self._raw_has_ansi = False
+        self._output_painted_at = 0.0
+        self._output_timer = QTimer(self)
+        self._output_timer.setSingleShot(True)
+        self._output_timer.timeout.connect(self._paint_output)
 
         send = QPushButton("Отправить")
         send.setObjectName("primaryButton")
@@ -878,6 +980,9 @@ class _CommandRequest(QFrame):
         self._active_output = max(0, min(index, len(self._step_rows) - 1))
         self._raw = ""
         self._live = ""
+        self._raw_has_ansi = False
+        self._output_painted_at = 0.0
+        self._output_timer.stop()
         self._secret = False
         self._prompted = False
         row = self._step_rows[self._active_output]
@@ -885,26 +990,73 @@ class _CommandRequest(QFrame):
         editor.setPlainText("")
         editor.setReadOnly(True)
         editor.setPlaceholderText("Команда выполняется…")
-        self._reveal_output(editor)
-        self._place_live(self._active_output)
-        self._stdin.setVisible(True)
-        self._stdin.clear()
-        self._stdin.setReadOnly(False)
-        self._stdin.setEchoMode(QLineEdit.EchoMode.Normal)
-        self._stdin.setPlaceholderText("Ввод в программу, затем Enter")
-        self._stop.setVisible(True)
-        self._screen.setVisible(False)
+        self._run_started = time.monotonic()
+        reveal = self._live_open or not self._quiet
+        if reveal:
+            self._reveal_output(editor)
+            self._place_live(self._active_output)
+            self._stdin.setVisible(True)
+            self._stdin.clear()
+            self._stdin.setReadOnly(False)
+            self._stdin.setEchoMode(QLineEdit.EchoMode.Normal)
+            self._stdin.setPlaceholderText("Ввод в программу, затем Enter")
+            self._stop.setVisible(True)
+            self._screen.setVisible(False)
+        else:
+            editor.setVisible(False)
+            row["rail"].setVisible(False)
+            self._live_host.setVisible(False)
+            self._quiet_timer.start(_QUIET_REVEAL_MS)
+        self._countdown.hide()
+        rail = row["rail"]
+        rail_layout = rail.layout()
+        if rail_layout is not None and self._countdown.parent() is not rail:
+            rail_layout.insertWidget(0, self._countdown)
+        if not self._countdown_timer.isActive():
+            self._countdown_timer.start()
         self._meta.setText(
             f"{_count_phrase(len(self._step_rows))} · выполняется "
             f"{self._active_output + 1}/{len(self._step_rows)}"
         )
-        QTimer.singleShot(0, self._focus_stdin)
-        self._reveal_in_chat()
+        if reveal:
+            QTimer.singleShot(0, self._focus_stdin)
+            self._reveal_in_chat()
 
     def active_step_widget(self) -> QWidget | None:
         if not self._step_rows:
             return None
         return self._step_rows[self._active_output]["frame"]
+
+    def in_review(self) -> bool:
+        return bool(self._settled and self._review_row.isVisible())
+
+    def _clear_output_ceiling(self) -> None:
+        for row in self._step_rows:
+            editor = row["output"]
+            if getattr(editor, "_height_ceiling", 0):
+                editor._height_ceiling = 0
+                editor._fit()
+
+    def fit_single_review(self, viewport: int) -> None:
+        """Один вывод: блок сжимается, только если иначе кнопка не помещается с текстом."""
+        if not self.in_review() or len(self._step_rows) != 1:
+            self._clear_output_ceiling()
+            return
+        output = self._step_rows[0]["output"]
+        if not output.isVisible():
+            return
+        output._height_ceiling = 0
+        output._fit()
+        anchor = self._review_row
+        top = output.mapTo(self, QPoint(0, 0)).y()
+        bottom = anchor.mapTo(self, QPoint(0, anchor.height())).y()
+        room = max(1, int(viewport) - 16)
+        excess = bottom - top - room
+        if excess <= 0:
+            return
+        line = max(1, output.fontMetrics().lineSpacing())
+        output._height_ceiling = max(line + 8, output.height() - excess)
+        output._fit()
 
     def _show_reason(self) -> None:
         self._reason.setReadOnly(False)
@@ -929,8 +1081,9 @@ class _CommandRequest(QFrame):
             return
         self._choose("reject_reason", text)
 
-    def show_running(self) -> None:
-        """Команда пошла в терминал. Вывод копится в этом блоке."""
+    def show_running(self, quiet: bool = False) -> None:
+        """Команда пошла в терминал. Без предпросмотра вместо вывода крутится подпись."""
+        self._clear_output_ceiling()
         self._approval_row.hide()
         for row in self._step_rows:
             row["editor"].setReadOnly(True)
@@ -938,21 +1091,57 @@ class _CommandRequest(QFrame):
         self._hint.setVisible(False)
         self._settled = False
         self._editable = False
+        self._quiet = quiet
+        self._live_open = not quiet
+        if quiet:
+            self._start_running_label()
+        else:
+            self._stop_running_label()
         self.begin_step(0)
 
     def note_output(self, text: str, replace: bool) -> None:
         if self._editable or self._settled:
             return
-        if replace:
-            self._raw = text
+        ansi = "\x1b" in text or "\x9b" in text
+        if replace or self._raw_has_ansi or ansi:
+            self._raw = text if replace else self._raw + text
+            self._raw_has_ansi = self._raw_has_ansi or ansi or (
+                "\x1b" in self._raw or "\x9b" in self._raw
+            )
+            self._live = plain_terminal_text(self._raw)
         else:
             self._raw += text
-        self._live = plain_terminal_text(self._raw)
+            self._live += text.replace("\r", "")
+        now = time.monotonic()
+        if (
+            now - self._output_painted_at >= _OUTPUT_PAINT_S
+            and not self._output_timer.isActive()
+        ):
+            self._paint_output()
+            return
+        if not self._output_timer.isActive():
+            self._output_timer.start(int(_OUTPUT_PAINT_S * 1000))
+
+    def _paint_output(self) -> None:
+        self._output_timer.stop()
+        self._output_painted_at = time.monotonic()
+        if self._editable or self._settled or not self._step_rows:
+            return
+        shown = self._live
+        if len(shown) > _LIVE_PAINT_CHARS:
+            shown = (
+                "… показан хвост длинного вывода …\n" + shown[-_LIVE_PAINT_CHARS:]
+            )
         editor = self._step_rows[self._active_output]["output"]
-        editor.setPlainText(self._live)
+        editor.setPlainText(shown)
         cursor = editor.textCursor()
         cursor.movePosition(cursor.MoveOperation.End)
         editor.setTextCursor(cursor)
+        if self._quiet and not self._live_open and (
+            _pager_waiting(self._live) or _asks_for_answer(self._live)
+        ):
+            self.reveal_live_io()
+            return
         if not self._prompted and _pager_waiting(self._live):
             self._prompted = True
             self._stdin.setPlaceholderText("q и Enter закрывают more")
@@ -963,6 +1152,7 @@ class _CommandRequest(QFrame):
         if self._settled or self._secret:
             return
         self._secret = True
+        self._open_live_surface()
         self._place_live(self._active_output)
         self._stdin.setVisible(True)
         self._stdin.setEchoMode(QLineEdit.EchoMode.Password)
@@ -980,6 +1170,7 @@ class _CommandRequest(QFrame):
         """Полноэкранный ввод: клавиши уходят в ту же сессию."""
         if self._settled:
             return
+        self._open_live_surface()
         self._place_live(self._active_output)
         if not self._screen.isVisible():
             self._screen.setVisible(True)
@@ -1013,7 +1204,65 @@ class _CommandRequest(QFrame):
         self._stdin.clear()
         self.stdin_submitted.emit(text + "\n")
 
+    def _sync_countdown(self) -> None:
+        if self._settled or self._run_started <= 0:
+            self._countdown_timer.stop()
+            self._countdown.hide()
+            return
+        text = countdown_label(time.monotonic() - self._run_started)
+        if not text:
+            self._countdown.hide()
+            return
+        self._countdown.setText(text)
+        self._countdown.show()
+
+    def _start_running_label(self) -> None:
+        self._run_phase = 0
+        self._run_label.setText(_RUN_FRAMES[0])
+        self._run_label.show()
+        if not self._run_timer.isActive():
+            self._run_timer.start()
+
+    def _stop_running_label(self) -> None:
+        self._quiet_timer.stop()
+        self._run_timer.stop()
+        self._run_label.hide()
+
+    def _advance_running(self) -> None:
+        self._run_phase = (self._run_phase + 1) % len(_RUN_FRAMES)
+        self._run_label.setText(_RUN_FRAMES[self._run_phase])
+
+    def _open_live_surface(self) -> None:
+        self._live_open = True
+        self._stop_running_label()
+
+    def reveal_live_io(self) -> None:
+        """Показать накопленный вывод, поле ввода и «Прервать»."""
+        if self._settled or self._live_open or not self._step_rows:
+            return
+        self._open_live_surface()
+        row = self._step_rows[self._active_output]
+        editor = row["output"]
+        self._reveal_output(editor)
+        self._place_live(self._active_output)
+        self._stdin.setVisible(True)
+        self._stdin.setReadOnly(False)
+        self._stop.setVisible(True)
+        self._screen.setVisible(False)
+        self._screen.set_interactive(False)
+        if _pager_waiting(self._live):
+            self._prompted = True
+            self._stdin.setPlaceholderText("q и Enter закрывают more")
+        self._focus_stdin()
+        self._reveal_in_chat()
+
     def _enter_review(self) -> None:
+        self._quiet = False
+        self._stop_running_label()
+        self._output_timer.stop()
+        self._run_started = 0.0
+        self._countdown_timer.stop()
+        self._countdown.hide()
         self._settled = True
         self._editable = True
         self._title.setText("Проверка вывода перед отправкой")
@@ -1140,6 +1389,17 @@ def _pager_waiting(text: str) -> bool:
     return "-- more --" in folded or "--more--" in folded
 
 
+def _asks_for_answer(text: str) -> bool:
+    """Последняя строка ждёт y/n или заканчивается вопросом."""
+    lines = [line.strip() for line in text.replace("\r", "").split("\n") if line.strip()]
+    if not lines:
+        return False
+    last = lines[-1].lower()
+    if last.endswith("?"):
+        return True
+    return any(mark in last for mark in ("(y/n)", "[y/n]", "yes/no", "y/n"))
+
+
 class ChatPane(QWidget):
     send_requested = Signal()
     stop_requested = Signal()
@@ -1202,12 +1462,7 @@ class ChatPane(QWidget):
         top.addWidget(self._model_combo, 0, Qt.AlignmentFlag.AlignVCenter)
         top.addWidget(self._usage, 0, Qt.AlignmentFlag.AlignVCenter)
         head.addLayout(top)
-        self._auto_run = QCheckBox("Автовыполнение")
-        self._auto_run.setObjectName("autoRun")
-        self._auto_run.setChecked(True)
-        self._auto_run.setToolTip(
-            "выполнять автоматически при полном совпадении с паттернами"
-        )
+        self._auto_run = AutoRunPicker()
         self._review_output = QCheckBox("Предпросмотр вывода")
         self._review_output.setObjectName("reviewOutput")
         self._review_output.setChecked(True)
@@ -1287,6 +1542,9 @@ class ChatPane(QWidget):
         scroll.setWidget(self._messages_host)
         scroll.viewport().setAutoFillBackground(False)
         self._scroll = scroll
+        self._pinning = False
+        self._pin_again = False
+        scroll.verticalScrollBar().rangeChanged.connect(self._pin_after_layout)
         scroll.viewport().installEventFilter(self)
         root.addWidget(scroll, 1)
         self._picker = self._build_picker()
@@ -1531,8 +1789,8 @@ class ChatPane(QWidget):
     def focus_input(self) -> None:
         self._input.setFocus()
 
-    def auto_run_on_match(self) -> bool:
-        return self._auto_run.isChecked()
+    def auto_run_mode(self) -> str:
+        return self._auto_run.mode()
 
     def review_before_send(self) -> bool:
         return self._review_output.isChecked()
@@ -2020,6 +2278,14 @@ class ChatPane(QWidget):
         self._messages.insertWidget(self._tail_index(), widget)
         QTimer.singleShot(0, self._fit_bubbles)
 
+    def _pin_after_layout(self, _minimum: int = 0, _maximum: int = 0) -> None:
+        card = self._request_card
+        if card is None or not card.in_review() or self._pinning:
+            return
+        if len(card._step_rows) != 1:
+            return
+        self._pin_command_request()
+
     def reveal_command_request(self) -> None:
         """Держит блок запроса у нижнего края. Верх — только если он выше экрана."""
 
@@ -2032,6 +2298,7 @@ class ChatPane(QWidget):
 
     def _pin_command_request(self) -> None:
         card = self._request_card
+        self._pinning = True
         try:
             if card is None or card.isHidden():
                 return
@@ -2039,6 +2306,24 @@ class ChatPane(QWidget):
             self._messages.activate()
             bar = self._scroll.verticalScrollBar()
             view = max(1, self._scroll.viewport().height())
+            if card.in_review() and len(card._step_rows) > 1:
+                top = card.mapTo(self._messages_host, QPoint(0, 0)).y()
+                bar.setValue(min(bar.maximum(), max(0, top - 4)))
+                return
+            if card.in_review() and len(card._step_rows) == 1:
+                card.fit_single_review(view)
+                if card.layout() is not None:
+                    card.layout().activate()
+                self._messages.activate()
+                output = card._step_rows[0]["output"]
+                anchor = card._review_row
+                top = output.mapTo(self._messages_host, QPoint(0, 0)).y()
+                bottom = anchor.mapTo(self._messages_host, QPoint(0, anchor.height())).y()
+                if bottom - top <= view - 8:
+                    bar.setValue(min(bar.maximum(), max(0, top - 4)))
+                    return
+                bar.setValue(min(bar.maximum(), max(0, bottom - view + 12)))
+                return
             step = card.active_step_widget()
             if step is not None and card.height() >= view - 8:
                 top = step.mapTo(self._messages_host, QPoint(0, 0)).y()
@@ -2049,12 +2334,17 @@ class ChatPane(QWidget):
                     bar.setValue(max(0, top - 4))
                 return
             if card.height() >= view - 8:
-                top = max(0, card.y() - 4)
+                top = max(0, card.mapTo(self._messages_host, QPoint(0, 0)).y() - 4)
                 bar.setValue(min(bar.maximum(), top))
                 return
             bar.setValue(bar.maximum())
         except RuntimeError:
             return
+        finally:
+            self._pinning = False
+            if getattr(self, "_pin_again", False):
+                self._pin_again = False
+                self.reveal_command_request()
 
     def _scroll_bottom(self) -> None:
         """В самый низ. Второй проход ловит высоту, которая появляется после раскладки."""

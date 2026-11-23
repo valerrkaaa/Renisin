@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
@@ -19,7 +20,10 @@ def is_command_tool(name: str) -> bool:
     return name in {TOOL_NAME, LEGACY_TOOL_NAME}
 
 # Длинный лог не должен целиком уходить в контекст модели.
-OUTPUT_CHAR_LIMIT = 4000
+OUTPUT_CHAR_LIMIT = 16000
+# Сколько ждать вывод команды. После половины этого срока в карточке идёт отсчёт.
+COMMAND_WAIT_SECONDS = 600
+COUNTDOWN_AFTER_SECONDS = 300
 
 TOOL_DESCRIPTION = (
     "Выполнить команды в терминале этой сессии и получить их вывод. "
@@ -30,15 +34,17 @@ TOOL_DESCRIPTION = (
     "В пункте command — первые 50 символов команды, чтобы понять, чей это вывод. "
     "Если команда длиннее, после них стоит .... "
     "В пункте result — вывод этой команды. "
-    "Если соединение оборвалось по лимиту времени, у ещё не завершённых пунктов "
-    "result равен Request timeout, уже выполненные сохраняют свой вывод. "
+    f"Лимит одной команды — {COMMAND_WAIT_SECONDS} секунд. "
+    "После него выполнение сбрасывается, result начинается с Request timeout, "
+    "а следом возвращается то, что к этому моменту уже было в чате. "
+    "Ещё не начатые команды остаются с result, равным Request timeout. "
     "Пример для человека этим инструментом не показывай: пример — это блок кода в тексте. "
     "Нельзя вызывать интерактивные команды: nano, vim, vi, less, more, top, htop, man "
     "и любые программы, которые открывают интерактивный экран и ждут ввод. "
     "Такая команда будет прервана, а в ответ придёт отказ: "
     "MCP не поддерживает интерактивные сессии. "
-    "Длинный вывод обрезается: в конце будет пометка, что ответ урезан "
-    "из-за большого числа символов."
+    f"Вывод длиннее {OUTPUT_CHAR_LIMIT} символов обрезается: в конце будет пометка, "
+    "что ответ урезан из-за большого числа символов."
 )
 
 REQUEST_TIMEOUT = "Request timeout"
@@ -423,6 +429,32 @@ def finished_text(code: Optional[int], output: str) -> str:
     if shown:
         return f"выполнено, код {code_text}\n{shown}"
     return f"выполнено, код {code_text}"
+
+
+def timeout_text(output: str) -> str:
+    """Ответ модели после лимита времени: пометка и уже напечатанный вывод."""
+    shown = clip_output(output)
+    if shown:
+        return f"{REQUEST_TIMEOUT}\n{shown}"
+    return REQUEST_TIMEOUT
+
+
+def is_request_timeout(text: str) -> bool:
+    head = text.strip()
+    return head == REQUEST_TIMEOUT or head.startswith(REQUEST_TIMEOUT + "\n")
+
+
+def countdown_label(
+    elapsed: float,
+    limit: float = COMMAND_WAIT_SECONDS,
+    after: float = COUNTDOWN_AFTER_SECONDS,
+) -> str:
+    """Текст обратного отсчёта. Пустая строка, пока рано его показывать."""
+    if elapsed < after:
+        return ""
+    left = max(0, int(math.ceil(limit - elapsed)))
+    minutes, seconds = divmod(left, 60)
+    return f"до обрыва {minutes}:{seconds:02d}"
 
 
 def call_record(status: str, command: str, output: str, mcp: str = "") -> str:

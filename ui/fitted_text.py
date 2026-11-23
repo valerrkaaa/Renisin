@@ -182,7 +182,11 @@ def fit_limited_height(widget: QWidget, max_lines: int) -> int:
         chrome += widget.frameWidth() * 2
         needed = _block_content_height(widget) + chrome
         limit = line * max(1, int(max_lines)) + margin * 2 + chrome
-        needed = max(line + margin * 2 + chrome, needed)
+        floor = line + margin * 2 + chrome
+        needed = max(floor, needed)
+        ceiling = int(getattr(widget, "_height_ceiling", 0) or 0)
+        if ceiling > 0:
+            limit = min(limit, max(floor, ceiling))
         overflow = needed > limit + 1
         height = limit if overflow else needed
         widget._fits_without_scroll = not overflow
@@ -197,6 +201,8 @@ def fit_limited_height(widget: QWidget, max_lines: int) -> int:
             # Пара пикселей округления, без раздувания блока под пустое место.
             extra = min(int(widget.verticalScrollBar().maximum()), line)
             grown = min(int(height + extra), int(limit))
+            if ceiling > 0:
+                grown = min(grown, max(floor, ceiling))
             if grown != height:
                 widget.setFixedHeight(grown)
                 height = grown

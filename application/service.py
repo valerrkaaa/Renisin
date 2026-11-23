@@ -28,7 +28,10 @@ from application.terminal_mcp import (
     CommandAsk,
     CommandStep,
     call_record,
+    COMMAND_WAIT_SECONDS,
+    clip_output,
     finished_text,
+    is_request_timeout,
     lounge_origin,
     lounge_tab_id,
     lounge_tools,
@@ -43,6 +46,7 @@ from application.terminal_mcp import (
     refusal,
     refusal_reason,
     REQUEST_TIMEOUT,
+    timeout_text,
 )
 from application.ports import (
     DriverFactory,
@@ -706,6 +710,14 @@ class ApplicationService:
             watch.done.set()
         if session_id:
             self.cancel_command(session_id)
+
+    def release_mcp_command(self, session_id: domain.SessionId) -> None:
+        """Прервать команду и сразу отпустить карточку, не дожидаясь конца чтения."""
+        self.cancel_command(session_id)
+        with self._lock:
+            watch = self._mcp_watch.get(session_id)
+        if watch is not None:
+            watch.done.set()
 
     def cancel_command(self, session_id: domain.SessionId) -> None:
         """Остановить текущую интерактивную команду, не закрывая сессию."""
@@ -2303,16 +2315,22 @@ class ApplicationService:
             except Exception as exc:
                 reason = refusal_reason(str(exc) or "не удалось запустить команду")
                 return reason, "", None
-            if not self._wait_mcp(watch, 600, alive):
+            timed_out = not self._wait_mcp(watch, COMMAND_WAIT_SECONDS, alive)
+            if timed_out:
                 self.cancel_command(session_id)
                 watch.done.wait(5)
-                if watch.peer:
-                    return REQUEST_TIMEOUT, "", None
             self._raise_if_chat_stopped()
             raw_output = watch.output if watch.output.strip() else watch.live
             output = plain_terminal_text(raw_output)
-            if watch.peer:
-                return REQUEST_TIMEOUT, output, watch.code
+            if watch.interactive and not watch.allow_input:
+                reason = refusal_reason(INTERACTIVE_REASON)
+                if watch.cut:
+                    shown = clip_output(output)
+                    if shown:
+                        reason = f"{reason}\n{shown}"
+                return reason, output, watch.code
+            if timed_out or watch.peer:
+                return timeout_text(output), output, watch.code
             if watch.refusal:
                 return refusal_reason(watch.refusal), output, watch.code
             if watch.interactive or watch.shell:
@@ -2373,10 +2391,10 @@ class ApplicationService:
             model_text, output, _code = self.capture_mcp_output(
                 session_id, step.command, alive=alive
             )
-            if model_text == REQUEST_TIMEOUT:
+            if is_request_timeout(model_text):
                 stopped = True
-                reason = REQUEST_TIMEOUT
-                rows.append((step.command, REQUEST_TIMEOUT))
+                reason = model_text
+                rows.append((step.command, model_text))
                 continue
             status = "отказ" if model_text.strip().startswith("отказ") else "выполнено"
             body = model_text if status == "отказ" or not output.strip() else output
@@ -2446,6 +2464,16 @@ class ApplicationService:
             if alive is not None and not alive():
                 watch.peer = True
                 return False
+            # Без предпросмотра полноэкранный вывод сам отменяет команду.
+            # Если процесс после этого не завершился, ответ модели не ждёт его.
+            if (
+                watch.interactive
+                and not watch.allow_input
+                and watch.interactive_at > 0
+                and time.monotonic() - watch.interactive_at >= 3
+            ):
+                watch.cut = True
+                return False
             if time.monotonic() >= deadline:
                 return False
         return True
@@ -2489,6 +2517,7 @@ class ApplicationService:
                 watch.live += event.payload
             if event.alternate and not watch.interactive and not watch.ignore_shell:
                 watch.interactive = True
+                watch.interactive_at = time.monotonic()
                 return True
             return False
         if event.event_type == domain.EventType.COMMAND_FINISHED:
@@ -3500,6 +3529,8 @@ class _McpWatch:
         self.refusal = ""
         self.allow_input = False
         self.peer = False
+        self.interactive_at = 0.0
+        self.cut = False
 
 
 # Сколько команд модель может выполнить за один ответ пользователю.

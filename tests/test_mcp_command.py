@@ -671,6 +671,41 @@ class McpCommandTests(unittest.TestCase):
         self.assertIn("nano", driver.sent)
         self.assertTrue(driver.cancelled.is_set())
 
+    def test_fullscreen_that_does_not_exit_still_answers(self) -> None:
+        driver = _Driver()
+        service, driver, profiles = _world(driver)
+        info = _session(service, profiles)
+        service.set_command_approver(lambda _prompt: CommandAnswer("run"))
+        release = threading.Event()
+
+        def send(request: domain.CommandRequest) -> None:
+            driver.sent.append(request.text)
+
+            def work() -> None:
+                driver.sink(domain.OutputEvent(
+                    session_id=request.session_id,
+                    event_type=domain.EventType.OUTPUT_CHUNK,
+                    timestamp=datetime.now(),
+                    command_id=request.command_id,
+                    stream_type=domain.StreamType.STDOUT,
+                    payload="menu\n",
+                    persist=False,
+                    alternate=True,
+                ))
+                release.wait(30)
+
+            threading.Thread(target=work, daemon=True).start()
+
+        driver.send = send
+        started = time.monotonic()
+        result = service.run_mcp_command(info.session_id, "экран", "top")
+        elapsed = time.monotonic() - started
+        release.set()
+        rows = json.loads(result)
+        self.assertLess(elapsed, 10)
+        self.assertTrue(rows[0]["result"].startswith("отказ"))
+        self.assertIn("menu", rows[0]["result"])
+
     def test_interactive_approval_waits_for_the_user(self) -> None:
         driver = _Driver()
         service, driver, profiles = _world(driver)
@@ -1097,6 +1132,27 @@ class OutputClipTests(unittest.TestCase):
         self.assertLess(text.index("обрезано"), len(text))
         self.assertNotIn("x" * (OUTPUT_CHAR_LIMIT + 1), text)
 
+    def test_timeout_keeps_the_output_printed_so_far(self) -> None:
+        from application.terminal_mcp import (
+            REQUEST_TIMEOUT,
+            countdown_label,
+            is_request_timeout,
+            timeout_text,
+        )
+
+        bare = timeout_text("")
+        self.assertEqual(bare, REQUEST_TIMEOUT)
+        self.assertTrue(is_request_timeout(bare))
+        text = timeout_text("строка из терминала\nещё")
+        self.assertTrue(text.startswith(REQUEST_TIMEOUT + "\n"))
+        self.assertIn("строка из терминала", text)
+        self.assertTrue(is_request_timeout(text))
+        self.assertFalse(is_request_timeout("выполнено, код 0"))
+        self.assertEqual(countdown_label(299), "")
+        self.assertEqual(countdown_label(300), "до обрыва 5:00")
+        self.assertEqual(countdown_label(540), "до обрыва 1:00")
+        self.assertEqual(countdown_label(600), "до обрыва 0:00")
+
 
 class ClientToolTests(unittest.TestCase):
     def test_complete_turn_reads_tool_call(self) -> None:
@@ -1425,10 +1481,43 @@ class ChatCardTests(unittest.TestCase):
         self.assertEqual(delivered[0][4], 0)
         pane.close()
 
+    def test_countdown_appears_in_the_output_block_after_five_minutes(self) -> None:
+        import time
+
+        from PySide6.QtGui import QFont
+        from PySide6.QtWidgets import QApplication, QFrame, QLabel
+
+        from ui.chat_pane import ChatPane
+
+        pane = ChatPane(QFont("Consolas"))
+        pane.resize(500, 500)
+        pane.show()
+        QApplication.processEvents()
+        pane.show_command_request("id-1", "посмотреть", "dir /s")
+        pane.show_command_running("id-1")
+        card = pane.findChild(QFrame, "commandRequest")
+        assert card is not None
+        label = card.findChild(QLabel, "commandCountdown")
+        assert label is not None
+        self.assertFalse(label.isVisible())
+        card._run_started = time.monotonic() - 301
+        card._sync_countdown()
+        self.assertEqual(label.parent().objectName(), "commandOutRail")
+        self.assertFalse(label.isHidden())
+        self.assertTrue(label.text().startswith("до обрыва 4:"))
+        card._run_started = time.monotonic() - 100
+        card._sync_countdown()
+        self.assertTrue(label.isHidden())
+        pane.show_command_result("id-1", "хвост\n", "Request timeout\nхвост", None)
+        QApplication.processEvents()
+        self.assertTrue(label.isHidden())
+        pane.close()
+
     def test_approval_card_stays_in_view_when_it_changes_state(self) -> None:
+        from PySide6.QtCore import QPoint
         from PySide6.QtGui import QFont
         from PySide6.QtTest import QTest
-        from PySide6.QtWidgets import QApplication, QFrame
+        from PySide6.QtWidgets import QApplication, QFrame, QPushButton
 
         from ui.chat_pane import ChatPane
 
@@ -1447,8 +1536,89 @@ class ChatCardTests(unittest.TestCase):
         assert card is not None
         bar = pane._scroll.verticalScrollBar()
         viewport = pane._scroll.viewport().height()
-        self.assertGreaterEqual(card.y() + 8, bar.value())
+        send = next(
+            button for button in card.findChildren(QPushButton) if button.text() == "Отправить"
+        )
+        button_bottom = send.mapTo(pane._messages_host, QPoint(0, send.height())).y()
+        self.assertLessEqual(button_bottom, bar.value() + viewport + 2)
         self.assertLess(card.y(), bar.value() + viewport)
+        pane.close()
+
+    def test_single_preview_keeps_the_send_button_with_the_output(self) -> None:
+        from PySide6.QtCore import QPoint
+        from PySide6.QtGui import QFont
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QApplication, QFrame, QPushButton
+
+        from ui.chat_pane import ChatPane
+
+        pane = ChatPane(QFont("Consolas"))
+        pane.resize(480, 460)
+        pane.show()
+        QApplication.processEvents()
+        pane.append_message("user", "запрос " * 40)
+        pane.show_command_request("id-one", "посмотреть", "echo hello")
+        pane.show_command_result("id-one", "hello\n" * 6, "выполнено, код 0\nhello", 0)
+        QTest.qWait(40)
+        card = pane.findChild(QFrame, "commandRequest")
+        assert card is not None
+        host = pane._messages_host
+        bar = pane._scroll.verticalScrollBar()
+        view = pane._scroll.viewport().height()
+        output = card._step_rows[0]["output"]
+        send = next(
+            button for button in card.findChildren(QPushButton) if button.text() == "Отправить"
+        )
+        top = output.mapTo(host, QPoint(0, 0)).y()
+        button_bottom = send.mapTo(host, QPoint(0, send.height())).y()
+        self.assertGreater(view, 80)
+        self.assertLess(button_bottom - top, view)
+        self.assertGreaterEqual(top, bar.value() - 2)
+        self.assertLessEqual(button_bottom, bar.value() + view + 2)
+        self.assertEqual(output.verticalScrollBar().maximum(), 0)
+        pane.close()
+
+    def test_several_previews_stay_at_the_first_output(self) -> None:
+        from PySide6.QtCore import QPoint
+        from PySide6.QtGui import QFont
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QApplication, QPushButton
+
+        from ui.chat_pane import ChatPane
+
+        pane = ChatPane(QFont("Consolas"))
+        pane.resize(480, 280)
+        pane.show()
+        QApplication.processEvents()
+        pane.append_message("user", "запрос " * 20)
+        pane.show_command_request(
+            "id-many",
+            "две",
+            "echo a",
+            steps=(("первая", "echo a"), ("вторая", "echo b")),
+        )
+        pane.show_command_steps(
+            "id-many",
+            (
+                ("echo a", "a\n" * 24, "выполнено\n", 0),
+                ("echo b", "b\n" * 24, "выполнено\n", 0),
+            ),
+        )
+        QTest.qWait(40)
+        card = pane._request_card
+        assert card is not None
+        host = pane._messages_host
+        bar = pane._scroll.verticalScrollBar()
+        view = pane._scroll.viewport().height()
+        top = card.mapTo(host, QPoint(0, 0)).y()
+        send = next(
+            button for button in card.findChildren(QPushButton) if button.text() == "Отправить"
+        )
+        button_top = send.mapTo(host, QPoint(0, 0)).y()
+        self.assertGreater(card.height(), view)
+        self.assertLessEqual(bar.value(), top + 4)
+        self.assertGreaterEqual(top + 8, bar.value())
+        self.assertGreater(button_top, bar.value() + view)
         pane.close()
 
     def test_terminal_accepts_a_command_while_output_waits(self) -> None:
@@ -1514,6 +1684,67 @@ class ChatCardTests(unittest.TestCase):
         self.assertTrue(window.input.isEnabled())
         window.close()
 
+    def test_quiet_run_shows_the_animation_until_a_prompt(self) -> None:
+        from PySide6.QtGui import QFont
+        from PySide6.QtWidgets import QApplication, QLabel, QLineEdit
+
+        from ui.chat_pane import ChatPane
+
+        pane = ChatPane(QFont("Consolas"))
+        pane.resize(480, 420)
+        pane.show()
+        QApplication.processEvents()
+        pane.show_command_request("id-quiet", "подтвердить", "del file")
+        card = pane._request_card
+        assert card is not None
+        card.show_running(quiet=True)
+        QApplication.processEvents()
+        output = card._step_rows[0]["output"]
+        label = pane.findChild(QLabel, "commandRunning")
+        stdin = pane.findChild(QLineEdit, "commandStdin")
+        assert label is not None and stdin is not None
+        self.assertFalse(label.isHidden())
+        self.assertTrue(label.text().startswith("Выполняется"))
+        self.assertTrue(output.isHidden())
+        self.assertTrue(card._live_host.isHidden())
+        pane.note_command_output("id-quiet", "Delete file (y/n) ", False)
+        QApplication.processEvents()
+        self.assertFalse(output.isHidden())
+        self.assertFalse(card._live_host.isHidden())
+        self.assertTrue(label.isHidden())
+        self.assertFalse(stdin.isHidden())
+        pane.close()
+
+    def test_quiet_run_opens_input_after_five_seconds(self) -> None:
+        from PySide6.QtGui import QFont
+        from PySide6.QtWidgets import QApplication, QLabel, QLineEdit
+
+        from ui.chat_pane import ChatPane
+
+        pane = ChatPane(QFont("Consolas"))
+        pane.resize(480, 420)
+        pane.show()
+        QApplication.processEvents()
+        pane.show_command_request("id-wait", "долгая", "ping")
+        card = pane._request_card
+        assert card is not None
+        card.show_running(quiet=True)
+        self.assertEqual(card._quiet_timer.interval(), 5000)
+        self.assertTrue(card._quiet_timer.isActive())
+        pane.note_command_output("id-wait", "still working\n", False)
+        QApplication.processEvents()
+        self.assertTrue(card._step_rows[0]["output"].isHidden())
+        card.reveal_live_io()
+        QApplication.processEvents()
+        label = pane.findChild(QLabel, "commandRunning")
+        stdin = pane.findChild(QLineEdit, "commandStdin")
+        assert label is not None and stdin is not None
+        self.assertTrue(label.isHidden())
+        self.assertFalse(card._step_rows[0]["output"].isHidden())
+        self.assertIn("still working", card._step_rows[0]["output"].toPlainText())
+        self.assertFalse(stdin.isHidden())
+        pane.close()
+
     def test_review_checkbox_sends_the_answer_immediately_when_off(self) -> None:
         from PySide6.QtGui import QFont
         from PySide6.QtWidgets import QApplication, QCheckBox, QPushButton
@@ -1555,8 +1786,11 @@ class ChatCardTests(unittest.TestCase):
             if button.text() == "Выполнить"
         )
         run.click()
-        QApplication.processEvents()
-        self.assertEqual([item.action for item in answers], ["run"])
+        for _ in range(30):
+            QApplication.processEvents()
+            if answers:
+                break
+        self.assertEqual([item.action for item in answers], ["deliver"])
         self.assertNotIn("id-off", window._reviewing)
         self.assertIsNone(window.chat_pane._request_card)
         window.close()
@@ -1642,7 +1876,7 @@ class ChatCardTests(unittest.TestCase):
     def test_auto_run_keeps_the_call_in_the_chat(self) -> None:
         from PySide6.QtCore import Qt
         from PySide6.QtTest import QTest
-        from PySide6.QtWidgets import QApplication, QLabel, QTextEdit
+        from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QTextEdit
 
         from application.command_rules import TextSpan
         from application.terminal_mcp import CommandAsk
@@ -1659,8 +1893,6 @@ class ChatCardTests(unittest.TestCase):
 
         def finish(answer) -> None:
             answers.append(answer)
-            if answer.action == "run":
-                service._execute_mcp_command(info.session_id, "dir %USERPROFILE%")
 
         window._present_mcp((
             CommandAsk(
@@ -1673,9 +1905,29 @@ class ChatCardTests(unittest.TestCase):
             ),
             finish,
         ))
+        card = None
+        send = None
+        for _ in range(30):
+            QApplication.processEvents()
+            card = window.chat_pane._request_card
+            if card is None:
+                continue
+            send = next(
+                (
+                    button
+                    for button in card._review_row.findChildren(QPushButton)
+                    if button.text() == "Отправить"
+                ),
+                None,
+            )
+            if card._review_row.isVisible() and send is not None:
+                break
+        assert card is not None and send is not None
+        self.assertEqual(answers, [])
+        self.assertTrue(card._approval_row.isHidden())
+        send.click()
         QApplication.processEvents()
-        QApplication.processEvents()
-        self.assertEqual([item.action for item in answers], ["run"])
+        self.assertEqual([item.action for item in answers], ["deliver"])
         cards = [
             card
             for card in window.findChildren(CommandCard)
@@ -1775,10 +2027,11 @@ class ChatCardTests(unittest.TestCase):
         pane.close()
 
     def test_auto_run_shows_the_block_then_executes_a_full_match(self) -> None:
-        from PySide6.QtWidgets import QApplication, QCheckBox, QFrame
+        from PySide6.QtWidgets import QApplication, QFrame, QPushButton, QRadioButton
 
         from application.command_rules import TextSpan
         from application.terminal_mcp import CommandAsk, lounge_origin
+        from ui.chat_pane import AUTO_FILTERS, AUTO_OFF, AutoRunPicker
         from ui.general_chat import GENERAL_CHAT_ID
         from ui.main_window import MainWindow
 
@@ -1788,16 +2041,16 @@ class ChatCardTests(unittest.TestCase):
         window.show()
         window._activate_session(info.session_id)
         QApplication.processEvents()
-        tip = "выполнять автоматически при полном совпадении с паттернами"
-        personal = window.chat_pane.findChild(QCheckBox, "autoRun")
-        lounge_box = window._lounge.findChild(QCheckBox, "autoRun")
+        personal = window.chat_pane.findChild(AutoRunPicker, "autoRun")
+        lounge_box = window._lounge.findChild(AutoRunPicker, "autoRun")
         assert personal is not None and lounge_box is not None
-        self.assertTrue(personal.isChecked())
-        self.assertTrue(lounge_box.isChecked())
-        self.assertEqual(personal.text(), "Авто")
-        self.assertEqual(lounge_box.text(), "Авто")
-        self.assertEqual(personal.toolTip(), tip)
-        self.assertEqual(lounge_box.toolTip(), tip)
+        self.assertEqual(personal.mode(), AUTO_FILTERS)
+        self.assertEqual(lounge_box.mode(), AUTO_FILTERS)
+        self.assertTrue(personal.findChild(QRadioButton, "autoRunFilters").isChecked())
+        self.assertEqual(
+            personal.findChild(QRadioButton, "autoRunAll").toolTip(),
+            "Полное автовыполнение: все команды выполняются сразу.",
+        )
 
         full = ((TextSpan("ls", True, True),),)
         answers: list = []
@@ -1809,13 +2062,32 @@ class ChatCardTests(unittest.TestCase):
         ))
         self.assertIsNotNone(window.chat_pane.findChild(QFrame, "commandRequest"))
         self.assertEqual(answers, [])
+        card = None
+        send = None
+        for _ in range(30):
+            QApplication.processEvents()
+            card = window.chat_pane._request_card
+            if card is None:
+                continue
+            send = next(
+                (
+                    button
+                    for button in card._review_row.findChildren(QPushButton)
+                    if button.text() == "Отправить"
+                ),
+                None,
+            )
+            if card._review_row.isVisible() and send is not None:
+                break
+        assert card is not None and send is not None
+        self.assertTrue(card._approval_row.isHidden())
+        send.click()
         QApplication.processEvents()
-        self.assertEqual([item.action for item in answers], ["run"])
-        QApplication.processEvents()
+        self.assertEqual([item.action for item in answers], ["deliver"])
         self.assertIsNone(window.chat_pane._request_card)
         self.assertIsNone(window.chat_pane.findChild(QFrame, "commandRequest"))
 
-        personal.setChecked(False)
+        personal.set_mode(AUTO_OFF)
         answers.clear()
         window._present_mcp((
             CommandAsk(
@@ -1826,8 +2098,9 @@ class ChatCardTests(unittest.TestCase):
         QApplication.processEvents()
         self.assertEqual(answers, [])
         self.assertIsNotNone(window.chat_pane.findChild(QFrame, "commandRequest"))
+        window._on_command_decided("auto-2", "reject", "")
 
-        personal.setChecked(True)
+        personal.set_mode(AUTO_FILTERS)
         answers.clear()
         partial = ((
             TextSpan("grep a", True, True),
@@ -1849,6 +2122,7 @@ class ChatCardTests(unittest.TestCase):
         self.assertEqual(answers, [])
         self.assertIsNotNone(window.chat_pane.findChild(QFrame, "commandRequest"))
 
+        window._on_command_decided("auto-3", "reject", "")
         window._activate_session(GENERAL_CHAT_ID)
         QApplication.processEvents()
         answers.clear()
@@ -1866,11 +2140,53 @@ class ChatCardTests(unittest.TestCase):
             answers.append,
         ))
         self.assertIsNotNone(window._lounge.findChild(QFrame, "commandRequest"))
-        QApplication.processEvents()
-        self.assertEqual([item.action for item in answers], ["run"])
+        for _ in range(30):
+            QApplication.processEvents()
+            if answers:
+                break
+        self.assertEqual([item.action for item in answers], ["deliver"])
         QApplication.processEvents()
         self.assertIsNone(window._lounge._tabs[window._lounge._current].request)
         self.assertIsNone(window._lounge.findChild(QFrame, "commandRequest"))
+        window.close()
+
+    def test_full_auto_runs_even_without_a_filter_match(self) -> None:
+        from PySide6.QtWidgets import QApplication, QCheckBox
+
+        from application.command_rules import TextSpan
+        from application.terminal_mcp import CommandAsk
+        from ui.chat_pane import AUTO_ALL
+        from ui.main_window import MainWindow
+
+        service, _driver, profiles = _world()
+        info = _session(service, profiles)
+        window = MainWindow(service)
+        window.show()
+        window._activate_session(info.session_id)
+        QApplication.processEvents()
+        window.chat_pane._auto_run.set_mode(AUTO_ALL)
+        window.chat_pane.findChild(QCheckBox, "reviewOutput").setChecked(False)
+        answers: list = []
+        window._present_mcp((
+            CommandAsk(
+                "auto-all",
+                info.session_id,
+                "смешать",
+                "grep a && rm x",
+                parts=("grep a && rm x",),
+                spans=((
+                    TextSpan("grep a", True, True),
+                    TextSpan(" && ", False, False),
+                    TextSpan("rm x", False, True),
+                ),),
+            ),
+            answers.append,
+        ))
+        for _ in range(30):
+            QApplication.processEvents()
+            if answers:
+                break
+        self.assertEqual([item.action for item in answers], ["deliver"])
         window.close()
 
     def test_window_shows_request_from_background_thread(self) -> None:

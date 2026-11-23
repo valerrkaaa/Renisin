@@ -151,6 +151,7 @@ class WindowsLaunchTests(unittest.TestCase):
         script = base64.b64decode(command.split()[-1]).decode("utf-16-le")
         bat = _hosted_bat(script)
         self.assertIn("echo hello-from-vibe", bat)
+        self.assertIn('@call "%TEMP%\\vibe-body-tag1.bat"', bat)
         self.assertNotIn(r"C:\no\such\dir", script)
         self.assertNotIn("/home/user", bat)
 
@@ -198,10 +199,21 @@ class WindowsLaunchTests(unittest.TestCase):
 
 
 def _hosted_bat(script: str) -> str:
+    """Все bat, которые powershell пишет в %TEMP%: внешний и тело команды."""
     marker = "FromBase64String('"
-    start = script.index(marker) + len(marker)
-    end = script.index("')", start)
-    return base64.b64decode(script[start:end]).decode("utf-8")
+    parts = []
+    start = 0
+    while True:
+        found = script.find(marker, start)
+        if found < 0:
+            break
+        begin = found + len(marker)
+        end = script.find("')", begin)
+        if end < 0:
+            break
+        parts.append(base64.b64decode(script[begin:end]).decode("utf-8"))
+        start = end + 2
+    return "\n".join(parts)
 
 
 def _run_windows(command: str, env: dict) -> subprocess.CompletedProcess:

@@ -466,6 +466,10 @@ class TerminalView(QWidget):
         metrics = QFontMetrics(self._font)
         count = self._visible_span()
         height = metrics.height() * count + 4
+        # Пока идёт ввод, кадр не сжимается: less и su сначала стирают экран,
+        # потом рисуют его заново. Сжатие на пустом кадре и есть рывок.
+        if self._interactive and self.height() > height > 0:
+            return
         if self.height() != height:
             self.setFixedHeight(height)
 

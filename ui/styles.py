@@ -27,6 +27,7 @@ FOCUS = "#b6b7d8"
 SELECTION = "#1f2440"
 DANGER = "#fb7185"
 OK = "#86efac"
+WARN = "#fcd34d"
 RADIUS = 5
 FONT_SIZE = 12
 FONT_FAMILY = "Segoe UI"
@@ -852,9 +853,14 @@ QFrame#commandStep {{
     border: 1px solid {BORDER};
     border-radius: 8px;
 }}
-QLabel#commandMeta, QLabel#commandHint {{
+QLabel#commandMeta, QLabel#commandHint, QLabel#commandRunning {{
     color: {MUTED};
     font-size: 11px;
+}}
+QLabel#commandCountdown {{
+    color: {WARN};
+    font-size: 11px;
+    font-weight: 600;
 }}
 QLabel#commandStepIndex, QLabel#commandPrompt {{
     color: {FAINT};
@@ -917,18 +923,18 @@ QFrame#chatHead QPushButton#usageButton:hover {{
     background: #222328;
     border-color: {ACCENT_HOVER};
 }}
-QCheckBox#autoRun::indicator, QCheckBox#reviewOutput::indicator {{
+QCheckBox#reviewOutput::indicator {{
     width: 30px;
     height: 17px;
     border-radius: 8px;
     background: {SURFACE};
     border: 1px solid {BORDER};
 }}
-QCheckBox#autoRun::indicator:checked, QCheckBox#reviewOutput::indicator:checked {{
+QCheckBox#reviewOutput::indicator:checked {{
     background: {ACCENT};
     border-color: {ACCENT};
 }}
-QFrame#chatHead QCheckBox#autoRun, QFrame#chatHead QCheckBox#reviewOutput {{
+QFrame#chatHead QCheckBox#reviewOutput {{
     color: {MUTED};
     background: {INPUT};
     border: 1px solid {BORDER};
@@ -936,7 +942,36 @@ QFrame#chatHead QCheckBox#autoRun, QFrame#chatHead QCheckBox#reviewOutput {{
     padding: 2px 10px 2px 8px;
     min-height: 26px;
 }}
-QFrame#chatHead QCheckBox#autoRun:checked, QFrame#chatHead QCheckBox#reviewOutput:checked {{
+QFrame#chatHead QCheckBox#reviewOutput:checked {{
+    color: {TEXT};
+    background: {SELECTION};
+    border-color: {ACCENT};
+}}
+QRadioButton#autoRunAll::indicator,
+QRadioButton#autoRunFilters::indicator,
+QRadioButton#autoRunOff::indicator {{
+    width: 0px;
+    height: 0px;
+}}
+QFrame#chatHead QRadioButton#autoRunAll,
+QFrame#chatHead QRadioButton#autoRunFilters,
+QFrame#chatHead QRadioButton#autoRunOff,
+QWidget#loungeHead QRadioButton#autoRunAll,
+QWidget#loungeHead QRadioButton#autoRunFilters,
+QWidget#loungeHead QRadioButton#autoRunOff {{
+    color: {MUTED};
+    background: {INPUT};
+    border: 1px solid {BORDER};
+    border-radius: 11px;
+    padding: 2px 8px;
+    min-height: 26px;
+}}
+QFrame#chatHead QRadioButton#autoRunAll:checked,
+QFrame#chatHead QRadioButton#autoRunFilters:checked,
+QFrame#chatHead QRadioButton#autoRunOff:checked,
+QWidget#loungeHead QRadioButton#autoRunAll:checked,
+QWidget#loungeHead QRadioButton#autoRunFilters:checked,
+QWidget#loungeHead QRadioButton#autoRunOff:checked {{
     color: {TEXT};
     background: {SELECTION};
     border-color: {ACCENT};

@@ -405,6 +405,17 @@ class PromptUiTests(unittest.TestCase):
         view.feed("\x1b[?1049h", columns=100, rows=24)
         self.assertGreater(view.height(), cell * 20)
 
+    def test_live_screen_does_not_collapse_when_redrawn(self) -> None:
+        from ui.styles import build_mono_font
+        from ui.terminal_view import TerminalView
+
+        view = TerminalView(build_mono_font())
+        view.set_interactive(True)
+        view.feed("root@host:~#\r\n", columns=80, rows=24)
+        kept = view.height()
+        view.feed("\x1b[2J\x1b[H")
+        self.assertGreaterEqual(view.height(), kept)
+
     def test_offline_session_shows_journal_and_restore(self) -> None:
         from PySide6.QtCore import Qt
         from PySide6.QtWidgets import QLabel

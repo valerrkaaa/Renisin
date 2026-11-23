@@ -139,9 +139,28 @@ class _CwdMark:
             self.cwd = path.rstrip("\\/")
 
 
-def _powershell_hosts_bat(bat: str, tag: str) -> str:
+def _cmd_user_batch(text: str) -> str:
+    """Текст пользователя отдельным bat: его перенаправления не держат внешний cmd."""
+    body = text.replace("\r\n", "\n").replace("\r", "\n")
+    return "\r\n".join(["@echo off", *body.split("\n")]) + "\r\n"
+
+
+def _powershell_hosts_bat(bat: str, tag: str, body: str = "") -> str:
     """Пишет bat в %TEMP% и запускает его. Каталог заранее не выбирается."""
     payload = base64.b64encode(bat.encode("utf-8")).decode("ascii")
+    body_payload = base64.b64encode(body.encode("utf-8")).decode("ascii") if body else ""
+    body_write = ""
+    body_remove = ""
+    if body:
+        body_write = (
+            f"$bodyPath = Join-Path $root 'vibe-body-{tag}.bat'\n"
+            "$body = [Text.Encoding]::UTF8.GetString("
+            f"[Convert]::FromBase64String('{body_payload}'))\n"
+            "[IO.File]::WriteAllText($bodyPath, $body, $utf8)\n"
+        )
+        body_remove = (
+            "Remove-Item -LiteralPath $bodyPath -Force -ErrorAction SilentlyContinue\n"
+        )
     return (
         "$ProgressPreference = 'SilentlyContinue'\n"
         "$root = $env:TEMP\n"
@@ -151,12 +170,14 @@ def _powershell_hosts_bat(bat: str, tag: str) -> str:
         f"$bat = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{payload}'))\n"
         "$utf8 = New-Object System.Text.UTF8Encoding $false\n"
         "[IO.File]::WriteAllText($path, $bat, $utf8)\n"
-        "$shell = $env:ComSpec\n"
+        + body_write
+        + "$shell = $env:ComSpec\n"
         "if ([string]::IsNullOrWhiteSpace($shell)) { $shell = 'cmd.exe' }\n"
         "& $shell /d /s /c ('call \"' + $path + '\"')\n"
         "$code = $LASTEXITCODE\n"
         "Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue\n"
-        "if (Test-Path -LiteralPath $cwd) {\n"
+        + body_remove
+        + "if (Test-Path -LiteralPath $cwd) {\n"
         "  $saved = [IO.File]::ReadAllText($cwd).Trim()\n"
         "  Remove-Item -LiteralPath $cwd -Force -ErrorAction SilentlyContinue\n"
         "  if ($saved) { Write-Output ('" + _CWD_MARK + "' + $saved) }\n"
@@ -1238,17 +1259,27 @@ class SSHSessionDriver:
         lines.append("exit $__vibe_ec")
         return "\n".join(lines) + "\n"
 
-    def _build_cmd_script(self, text: str, cwd_file: str) -> str:
+    def _build_cmd_script(
+        self, text: str, cwd_file: str, body_file: str = ""
+    ) -> str:
         # Без BOM: иначе @echo off не срабатывает и cmd печатает весь сценарий.
         # @ у служебных строк прячет их, даже если команда пользователя включит echo.
+        # Тело команды вызывается через call, чтобы `>` не прилипал к строке cd.
         lines = ["@echo off", "@chcp 65001 >nul"]
         if self._cwd and _is_windows_path(self._cwd):
             lines.append(f"@cd /d {_cmd_quote(self._cwd)}")
-        body = text.replace("\r\n", "\n").replace("\r", "\n")
-        lines.extend(body.split("\n"))
+        if body_file:
+            lines.append(f"@call {_cmd_quote(body_file)}")
+        else:
+            lines.append("@call :vibe_user")
         lines.append("@set __vibe_ec=%ERRORLEVEL%")
         lines.append(f"@cd > {_cmd_quote(cwd_file)}")
         lines.append("@exit /b %__vibe_ec%")
+        if not body_file:
+            lines.append(":vibe_user")
+            body = text.replace("\r\n", "\n").replace("\r", "\n")
+            lines.extend(body.split("\n"))
+            lines.append("@exit /b")
         return "\r\n".join(lines) + "\r\n"
 
     def _build_powershell_script(self, text: str, cwd_file: str) -> str:
@@ -1275,8 +1306,13 @@ class SSHSessionDriver:
         if self._remote_shell == "powershell":
             return _encode_powershell(self._powershell_marker_script(text))
         cwd_file = "%TEMP%\\vibe-cwd-" + tag + ".txt"
+        body_file = "%TEMP%\\vibe-body-" + tag + ".bat"
         return _encode_powershell(
-            _powershell_hosts_bat(self._build_cmd_script(text, cwd_file), tag)
+            _powershell_hosts_bat(
+                self._build_cmd_script(text, cwd_file, body_file),
+                tag,
+                _cmd_user_batch(text),
+            )
         )
 
     def _powershell_marker_script(self, text: str) -> str:
@@ -1370,11 +1406,10 @@ class SSHSessionDriver:
 
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         mark = None if use_pty else _CwdMark()
-        watch = (
-            shell_takeover.PromptWatch()
-            if interactive
-            else None
-        )
+        try:
+            channel.settimeout(0.3)
+        except Exception:
+            pass
 
         def take(text: str, *, raw: bool = False) -> None:
             if mark is not None and not raw:
@@ -1395,21 +1430,17 @@ class SSHSessionDriver:
                 alternate=fed_alt,
             )
 
-        if watch is not None:
-            try:
-                channel.settimeout(0.3)
-            except Exception:
-                pass
         try:
             while True:
+                with self._lock:
+                    cancelled = self._cancel
+                if cancelled:
+                    break
                 try:
                     data = channel.recv(8192)
                 except (socket.timeout, TimeoutError):
-                    if watch is not None and self._prompt_ready(watch, screen):
-                        self._handoff_shell(
-                            request, channel, screen, broker=False
-                        )
-                        return
+                    if channel.exit_status_ready():
+                        break
                     continue
                 except Exception:
                     break
@@ -1422,8 +1453,6 @@ class SSHSessionDriver:
                         err += chunk
                 if not data and not err:
                     break
-                if watch is not None:
-                    watch.mark()
                 text = decoder.decode(data + err)
                 if text:
                     take(text)
@@ -1441,10 +1470,21 @@ class SSHSessionDriver:
                 self._screen = None
                 self._live_request = None
 
-        try:
-            exit_code: Optional[int] = channel.recv_exit_status()
-        except Exception:
-            exit_code = None
+        exit_code: Optional[int] = None
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            try:
+                ready = channel.exit_status_ready()
+            except Exception:
+                break
+            if not ready:
+                time.sleep(0.05)
+                continue
+            try:
+                exit_code = channel.recv_exit_status()
+            except Exception:
+                exit_code = None
+            break
 
         if mark is not None and mark.cwd:
             self._cwd = mark.cwd
@@ -1537,11 +1577,6 @@ class SSHSessionDriver:
         except Exception:
             pass
         cancelled_at: Optional[float] = None
-        watch = (
-            shell_takeover.PromptWatch()
-            if shell_takeover.opens_shell(request.text)
-            else None
-        )
         handed = False
         try:
             while fence.exit_code is None:
@@ -1552,12 +1587,6 @@ class SSHSessionDriver:
                 try:
                     data = channel.recv(8192)
                 except (socket.timeout, TimeoutError):
-                    if watch is not None and self._prompt_ready(watch, screen):
-                        handed = True
-                        self._handoff_shell(
-                            request, channel, screen, broker=True, outer_tag=tag
-                        )
-                        return True
                     if (
                         cancelled_at is not None
                         and time.monotonic() - cancelled_at > 2
@@ -1571,8 +1600,6 @@ class SSHSessionDriver:
                 if not data:
                     self._drop_sudo_broker()
                     break
-                if watch is not None:
-                    watch.mark()
                 visible = fence.feed(decoder.decode(data))
                 if visible:
                     self._show_sudo_output(request, screen, visible)
@@ -1766,15 +1793,9 @@ class SSHSessionDriver:
             try:
                 data = channel.recv(8192)
             except (socket.timeout, TimeoutError):
-                if self._prompt_ready(watch, screen):
-                    if mode == "exit":
-                        self._pop_shell()
-                        self._finish_screen(request, screen, 0)
-                    else:
-                        self._handoff_shell(
-                            request, channel, screen,
-                            broker=broker, outer_tag=self._outer_tag,
-                        )
+                if mode == "exit" and self._prompt_ready(watch, screen):
+                    self._pop_shell()
+                    self._finish_screen(request, screen, 0)
                     return
                 continue
             except Exception:

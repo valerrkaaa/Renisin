@@ -15,7 +15,6 @@ from uuid import uuid4
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal
 from PySide6.QtGui import QFont, QFontMetrics, QGuiApplication, QTextCharFormat
 from PySide6.QtWidgets import (
-    QCheckBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -32,7 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from application.terminal_mcp import call_record
-from ui.chat_pane import _CommandRequest, _SelectableText, call_note
+from ui.chat_pane import AutoRunPicker, _CommandRequest, _SelectableText, call_note
 from ui.command_card import CommandCard
 from ui.fitted_text import FittedText, clamp_scroll_host, sync_scroll_extent
 from ui.command_input import GrowingText
@@ -71,6 +70,10 @@ class _Tab:
 
 class GeneralChatPage(QWidget):
     command_decided = Signal(str, str, str)
+    output_decided = Signal(str, str, bool, str, object)
+    command_input = Signal(str, str)
+    command_interrupt = Signal(str)
+    command_resized = Signal(int, int)
     rule_requested = Signal(str)
     send_requested = Signal()
     stop_requested = Signal()
@@ -167,8 +170,8 @@ class GeneralChatPage(QWidget):
     def current_tab_id(self) -> str:
         return self._tabs[self._current].tab_id
 
-    def auto_run_on_match(self) -> bool:
-        return self._auto_run.isChecked()
+    def auto_run_mode(self) -> str:
+        return self._auto_run.mode()
 
     def has_tab(self, tab_id: str) -> bool:
         return any(tab.tab_id == tab_id for tab in self._tabs)
@@ -248,12 +251,7 @@ class GeneralChatPage(QWidget):
         self._model_label.setObjectName("loungeModel")
         header.addWidget(self._model_label)
         header.addStretch(1)
-        self._auto_run = QCheckBox("Авто")
-        self._auto_run.setObjectName("autoRun")
-        self._auto_run.setChecked(True)
-        self._auto_run.setToolTip(
-            "выполнять автоматически при полном совпадении с паттернами"
-        )
+        self._auto_run = AutoRunPicker()
         header.addWidget(self._auto_run)
         self._model_combo = QComboBox()
         self._model_combo.setObjectName("loungeModelCombo")
@@ -652,12 +650,24 @@ class GeneralChatPage(QWidget):
                 request_id, intent, command, self._mono, target, parts, spans, steps
             )
             card.decided.connect(self.command_decided.emit)
+            card.output_decided.connect(self.output_decided.emit)
+            card.stdin_submitted.connect(
+                lambda data, rid=request_id: self.command_input.emit(rid, data)
+            )
+            card.interrupt_requested.connect(self.command_interrupt.emit)
+            card.input_generated.connect(
+                lambda data, rid=request_id: self.command_input.emit(rid, data)
+            )
+            card.resized.connect(self.command_resized.emit)
             card.rule_requested.connect(self.rule_requested.emit)
             self._request_card = card
             self._transcript.insertWidget(self._transcript.count() - 1, card)
         self._fit_transcript()
         QTimer.singleShot(0, self._fit_transcript)
         self._scroll_bottom()
+
+    def command_request(self):
+        return self._request_card
 
     def edited_commands(self, request_id: str):
         card = self._request_card
